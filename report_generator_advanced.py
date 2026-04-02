@@ -1778,13 +1778,13 @@ This section maps discovered vulnerabilities to the OWASP Top 10 2025 framework.
 """
 
         web = posture.get("web_security", {})
-        headers_count = web.get("security_headers", 0)
+        headers_count = self._get_security_header_count(web)
 
         section += f"""
 - **V1: Architecture** - Basic review completed [+]
 - **V2: Authentication** - Tested for common issues [+]
 - **V3: Session Management** - Headers analyzed [+]
-- **V9: Communications** - SSL/TLS: {'[+] Compliant' if web.get('ssl_enabled') else '[x] Non-compliant'}
+- **V9: Communications** - SSL/TLS: {'[+] Compliant' if self._get_ssl_enabled(web) else '[x] Non-compliant'}
 - **V10: Malicious Code** - GitHub scan completed [+]
 - **V14: Configuration** - Security headers: {'[+] Compliant' if headers_count >= 4 else '[!] Partial' if headers_count >= 2 else '[x] Non-compliant'}
 """
@@ -1793,7 +1793,7 @@ This section maps discovered vulnerabilities to the OWASP Top 10 2025 framework.
 #### PCI DSS (Payment Card Industry Data Security Standard)
 """
 
-        ssl_enabled = web.get("ssl_enabled")
+        ssl_enabled = self._get_ssl_enabled(web)
         waf_detected = posture.get("infrastructure", {}).get("waf_detected")
 
         pci_items = {
@@ -1885,6 +1885,33 @@ class DetailedReportGenerator:
         level1 = severity_order.get(sev1.upper(), 0)
         level2 = severity_order.get(sev2.upper(), 0)
         return sev1 if level1 >= level2 else sev2
+
+    def _get_ssl_enabled(self, web: dict) -> bool:
+        """Safely extract SSL/TLS enabled status from web_security posture dict.
+
+        SecurityAssessmentCollector stores SSL state under ``ssl_tls.enabled``.
+        The flat ``ssl_enabled`` key is kept as a fallback for any legacy data
+        that was stored with the older flat structure.
+        """
+        ssl_tls = web.get("ssl_tls")
+        if isinstance(ssl_tls, dict):
+            return bool(ssl_tls.get("enabled"))
+        return bool(web.get("ssl_enabled"))
+
+    def _get_security_header_count(self, web: dict) -> int:
+        """Safely extract security header count (0-5) from web_security posture dict.
+
+        SecurityAssessmentCollector stores security header data as a dict with a
+        ``score`` field ranging 0-100 (percentage of required headers present).
+        Dividing by 20 converts that 0-100 percentage to a 0-5 integer scale
+        (100 / 20 = 5) used throughout the report for display and comparisons.
+        If the value is already an int (legacy flat structure), it is returned as-is.
+        """
+        sh = web.get("security_headers", 0)
+        if isinstance(sh, dict):
+            # score is 0-100; divide by 20 to normalise to 0-5 scale
+            return round(sh.get("score", 0) / 20)
+        return int(sh or 0)
 
     def generate_markdown_report(self) -> str:
         """Generate detailed markdown report"""
@@ -2273,13 +2300,13 @@ This section analyzes the exposed attack surface of the target application.
 """
 
         web = posture.get("web_security", {}) or {}
-        headers_count = int(web.get("security_headers", 0) or 0)
+        headers_count = self._get_security_header_count(web)
 
         section += f"""
 - **V1: Architecture** - Basic review completed [+]
 - **V2: Authentication** - Tested for common issues [+]
 - **V3: Session Management** - Headers analyzed [+]
-- **V9: Communications** - SSL/TLS: {'[+] Compliant' if web.get('ssl_enabled') else '[x] Non-compliant'}
+- **V9: Communications** - SSL/TLS: {'[+] Compliant' if self._get_ssl_enabled(web) else '[x] Non-compliant'}
 - **V10: Malicious Code** - GitHub scan completed [+]
 - **V14: Configuration** - Security headers: {'[+] Compliant' if headers_count >= 4 else '[!] Partial' if headers_count >= 2 else '[x] Non-compliant'}
 """
@@ -2302,7 +2329,7 @@ This section analyzes the exposed attack surface of the target application.
             spf_exists = False
 
         section += f"""
-- **Control 3: Data Protection** - Encryption: {'[+]' if web.get('ssl_enabled') else '[x]'}
+- **Control 3: Data Protection** - Encryption: {'[+]' if self._get_ssl_enabled(web) else '[x]'}
 - **Control 9: Email Security** - SPF: {'[+] Configured' if spf_exists else '[x] Missing'}
 - **Control 13: Network Monitoring** - WAF: {'[+] Detected' if waf_detected else '[x] Not found'}
 
@@ -2340,12 +2367,13 @@ This section analyzes the exposed attack surface of the target application.
 
         # Web security risks (30 points)
         web = posture.get("web_security", {})
-        if not web.get("ssl_enabled"):
+        if not self._get_ssl_enabled(web):
             risk_score += 15
             findings_list.append("SSL/TLS not enabled (+15 risk)")
-        if web.get("security_headers", 0) < 3:
+        headers_count = self._get_security_header_count(web)
+        if headers_count < 3:
             risk_score += 10
-            findings_list.append(f"Missing security headers ({web.get('security_headers', 0)}/5) (+10 risk)")
+            findings_list.append(f"Missing security headers ({headers_count}/5) (+10 risk)")
 
         # Email security risks (10 points)
         spf_dmarc = recon.get("spf_dmarc", {})
@@ -2465,9 +2493,10 @@ Risk Breakdown:
 
         # Web security stats
         web = posture.get("web_security", {})
-        summary += f"| SSL/TLS | {'[+] Enabled' if web.get('ssl_enabled') else '[x] Disabled'} | Encryption status |\n"
-        summary += f"| Security Headers | {web.get('security_headers', 0)}/5 | "
-        summary += f"{'[+] Good' if web.get('security_headers', 0) >= 4 else '[!] Needs improvement' if web.get('security_headers', 0) >= 2 else '[x] Poor'} |\n"
+        _sec_count = self._get_security_header_count(web)
+        summary += f"| SSL/TLS | {'[+] Enabled' if self._get_ssl_enabled(web) else '[x] Disabled'} | Encryption status |\n"
+        summary += f"| Security Headers | {_sec_count}/5 | "
+        summary += f"{'[+] Good' if _sec_count >= 4 else '[!] Needs improvement' if _sec_count >= 2 else '[x] Poor'} |\n"
 
         # Vulnerability stats
         v = posture.get("vulnerabilities", {})
@@ -3066,8 +3095,8 @@ Timestamp:  {dns_data.get('timestamp', 'N/A')}
             section += f"- WAF detected: {'Yes' if infra.get('waf_detected') else 'No'}\n"
 
             section += "\n**Web Application Security:**\n"
-            section += f"- SSL/TLS enabled: {'Yes' if web.get('ssl_enabled') else 'No'}\n"
-            section += f"- Security headers present: {web.get('security_headers', 0)}\n"
+            section += f"- SSL/TLS enabled: {'Yes' if self._get_ssl_enabled(web) else 'No'}\n"
+            section += f"- Security headers present: {self._get_security_header_count(web)}\n"
             section += f"- Technology detected: {'Yes' if web.get('technologies_detected') else 'No'}\n"
 
             section += "\n**Vulnerability Summary (Automated Heuristics):**\n"
@@ -3166,7 +3195,7 @@ This section provides prioritized, actionable recommendations to improve the sec
         critical_items = []
 
         # SSL/TLS not enabled
-        if not web.get("ssl_enabled"):
+        if not self._get_ssl_enabled(web):
             critical_items.append({
                 "title": "Enable HTTPS/TLS Encryption",
                 "risk": "Data transmitted in plaintext can be intercepted",
@@ -3251,7 +3280,7 @@ This section provides prioritized, actionable recommendations to improve the sec
             })
 
         # Missing security headers
-        if web.get("security_headers", 0) < 3:
+        if self._get_security_header_count(web) < 3:
             high_items.append({
                 "title": "Configure Essential Security Headers",
                 "benefit": "Protect against common web attacks (clickjacking, MIME sniffing, XSS)",
