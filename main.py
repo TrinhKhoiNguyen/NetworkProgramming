@@ -14,7 +14,8 @@ if os.getenv("HKII_ENABLE_CREWAI_TELEMETRY") != "1":
 
 from agents import (
     create_security_assessment_crew,
-    reconnaissance_agent, vulnerability_analyst,
+    active_recon_agent, passive_recon_agent, 
+    vulnerability_scanner_agent, vulnerability_analyzer_agent,
     report_generator
 )
 from tools import validate_target
@@ -154,10 +155,10 @@ def run_assessment(target, phases, verbose=False):
         memory_context=memory_context
     )
     print("[+] Crew initialized with agents:")
-    print("  - Reconnaissance Specialist")
     print("  - Passive Reconnaissance Specialist")
-    print("  - Vulnerability Assessment Analyst")
-    print("  - Web Application Security Specialist")
+    print("  - Active Reconnaissance Specialist")
+    print("  - Vulnerability Scanner Agent")
+    print("  - Vulnerability Analyzer Agent")
     print("  - Report Generator")
 
     # Execute assessment
