@@ -52,7 +52,10 @@ def _configure_crewai_llm_env() -> None:
             )
 
         os.environ["OPENAI_API_KEY"] = key
-        os.environ["OPENAI_API_BASE"] = os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com"
+        deepseek_base = os.getenv("DEEPSEEK_BASE_URL") or "https://api.deepseek.com"
+        # Some clients read OPENAI_API_BASE while others read OPENAI_BASE_URL.
+        os.environ["OPENAI_API_BASE"] = deepseek_base
+        os.environ["OPENAI_BASE_URL"] = deepseek_base
         os.environ["OPENAI_MODEL_NAME"] = os.getenv("DEEPSEEK_MODEL") or (LLM_CONFIG.get("deepseek") or {}).get(
             "model", "deepseek/deepseek-chat"
         )
@@ -72,8 +75,10 @@ def _configure_crewai_llm_env() -> None:
         custom_base = os.getenv("OPENAI_API_BASE")
         if custom_base:
             os.environ["OPENAI_API_BASE"] = custom_base
+            os.environ["OPENAI_BASE_URL"] = custom_base
         else:
             os.environ.pop("OPENAI_API_BASE", None)
+            os.environ.pop("OPENAI_BASE_URL", None)
 
         os.environ["OPENAI_MODEL_NAME"] = os.getenv("OPENAI_MODEL_NAME") or (LLM_CONFIG.get("openai") or {}).get(
             "model", "gpt-4-turbo-preview"
@@ -83,6 +88,23 @@ def _configure_crewai_llm_env() -> None:
     raise ValueError(
         f"Unsupported LLM_PROVIDER='{provider}'. Supported: deepseek, openai."
     )
+
+
+def _should_enable_crewai_memory() -> bool:
+    """Decide whether Crew memory should be enabled for current runtime.
+
+    CrewAI memory often triggers embedding calls via OpenAI-compatible clients.
+    If credentials/provider are not fully configured for embeddings, keeping
+    memory on can spam runtime with 401/memory-path errors.
+    """
+    raw = (os.getenv("CREW_MEMORY_ENABLED") or "").strip().lower()
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    if raw in {"0", "false", "no", "off"}:
+        return False
+
+    # Safe default: disabled unless explicitly enabled.
+    return False
 
 
 # Configure environment for CrewAI BEFORE importing crewai
@@ -97,7 +119,11 @@ from tools import (
     common_endpoints_check, aggregate_scan_results, generate_security_report,
     validate_target, subdomain_enumeration, spf_dmarc_check, waf_detection,
     osint_github_search, authentication_check, idor_detection,
-    command_injection_check, logging_audit_check, exception_handling_check
+    command_injection_check, logging_audit_check, exception_handling_check,
+    crtsh_subdomain, security_misconfiguration_tool as security_misconfiguration_fn, cvss_scoring_tool,
+    owasp_mapping_tool, false_positive_filter_tool, fuzzing_tool,
+    parameter_discovery_tool, payload_testing_tool, risk_prioritization_tool,
+    report_formatting_tool, attack_chain_builder_tool
 )
 
 # ============================================================================
@@ -219,6 +245,72 @@ class ExceptionHandlingCheckTool(BaseTool):
     def _run(self, url: str) -> str:
         return str(exception_handling_check(url))
 
+class CrtshSubdomainTool(BaseTool):
+    name: str = "crtsh_subdomain"
+    description: str = "Enumerate subdomains from crt.sh certificate transparency logs"
+    def _run(self, domain: str) -> str:
+        return str(crtsh_subdomain(domain))
+
+class SecurityMisconfigurationTool(BaseTool):
+    name: str = "security_misconfiguration_tool"
+    description: str = "Detect security misconfiguration issues"
+    def _run(self, url: str) -> str:
+        return str(security_misconfiguration_fn(url))
+
+class CvssScoringTool(BaseTool):
+    name: str = "cvss_scoring_tool"
+    description: str = "Estimate CVSS-like scores from findings"
+    def _run(self, findings: str) -> str:
+        return str(cvss_scoring_tool(findings))
+
+class OwaspMappingTool(BaseTool):
+    name: str = "owasp_mapping_tool"
+    description: str = "Map findings to OWASP Top 10 categories"
+    def _run(self, findings: str) -> str:
+        return str(owasp_mapping_tool(findings))
+
+class FalsePositiveFilterTool(BaseTool):
+    name: str = "false_positive_filter_tool"
+    description: str = "Filter duplicated and low-confidence findings"
+    def _run(self, findings: str) -> str:
+        return str(false_positive_filter_tool(findings))
+
+class FuzzingTool(BaseTool):
+    name: str = "fuzzing_tool"
+    description: str = "Perform safe endpoint fuzzing"
+    def _run(self, url: str) -> str:
+        return str(fuzzing_tool(url))
+
+class ParameterDiscoveryTool(BaseTool):
+    name: str = "parameter_discovery_tool"
+    description: str = "Discover web parameters from URL and forms"
+    def _run(self, url: str) -> str:
+        return str(parameter_discovery_tool(url))
+
+class PayloadTestingTool(BaseTool):
+    name: str = "payload_testing_tool"
+    description: str = "Validate potential exploitability with non-destructive payloads"
+    def _run(self, url: str) -> str:
+        return str(payload_testing_tool(url))
+
+class RiskPrioritizationTool(BaseTool):
+    name: str = "risk_prioritization_tool"
+    description: str = "Prioritize findings by severity and impact"
+    def _run(self, findings: str) -> str:
+        return str(risk_prioritization_tool(findings))
+
+class AttackChainBuilderTool(BaseTool):
+    name: str = "attack_chain_builder_tool"
+    description: str = "Build attack chains from findings"
+    def _run(self, findings: str) -> str:
+        return str(attack_chain_builder_tool(findings))
+
+class ReportFormattingTool(BaseTool):
+    name: str = "report_formatting_tool"
+    description: str = "Format prioritized findings into markdown report"
+    def _run(self, input_data: str) -> str:
+        return str(report_formatting_tool(input_data))
+
 class AggregateScanResultsTool(BaseTool):
     name: str = "aggregate_scan_results"
     description: str = "Aggregate all scan results. Input should be a JSON string representing a list of scan result dictionaries."
@@ -275,6 +367,17 @@ logging_audit_check_tool = LoggingAuditCheckTool()
 exception_handling_check_tool = ExceptionHandlingCheckTool()
 aggregate_scan_results_tool = AggregateScanResultsTool()
 generate_security_report_tool = GenerateSecurityReportTool()
+crtsh_subdomain_tool = CrtshSubdomainTool()
+security_misconfiguration_tool_obj = SecurityMisconfigurationTool()
+cvss_scoring_tool_obj = CvssScoringTool()
+owasp_mapping_tool_obj = OwaspMappingTool()
+false_positive_filter_tool_obj = FalsePositiveFilterTool()
+fuzzing_tool_obj = FuzzingTool()
+parameter_discovery_tool_obj = ParameterDiscoveryTool()
+payload_testing_tool_obj = PayloadTestingTool()
+risk_prioritization_tool_obj = RiskPrioritizationTool()
+attack_chain_builder_tool_obj = AttackChainBuilderTool()
+report_formatting_tool_obj = ReportFormattingTool()
 
 
 # ============================================================================
@@ -283,16 +386,20 @@ generate_security_report_tool = GenerateSecurityReportTool()
 
 reconnaissance_agent = Agent(
     role="Reconnaissance Specialist",
-    goal="Thực hiện reconnaissance toàn diện trên target, bao gồm DNS lookup, "
+    goal="Thực hiện active reconnaissance toàn diện trên target, bao gồm "
           "port scanning, technology detection, subdomain enumeration, và thu thập "
           "thông tin để xác định attack surface.",
     backstory="Bạn là một security researcher có kinh nghiệm trong reconnaissance. "
               "Tâm điểm của bạn là thu thập thông tin một cách toàn diện về target "
               "mà không gây nhiễu hoặc tấn công trực tiếp. Bạn sử dụng các kỹ thuật "
               "passive và active reconnaissance để map out infrastructure.",
-    tools=[dns_lookup_tool, dns_comprehensive_tool, port_scan_tool, http_header_analysis_tool,
-           technology_detection_tool, whois_lookup_tool, validate_target_tool, subdomain_enumeration_tool,
-           spf_dmarc_check_tool, waf_detection_tool],
+    tools=[
+        validate_target_tool,
+        port_scan_tool,
+        technology_detection_tool,
+        waf_detection_tool,
+        subdomain_enumeration_tool,
+    ],
     verbose=True,
     allow_delegation=False
 )
@@ -305,8 +412,13 @@ passive_recon_agent = Agent(
     backstory="Bạn là một OSINT expert chuyên sâu vào gathering public information. "
               "Bạn biết cách sử dụng DNS, WHOIS, public APIs, GitHub search để xác định "
               "infrastructure và exposed source code.",
-    tools=[dns_lookup_tool, dns_comprehensive_tool, whois_lookup_tool, http_header_analysis_tool,
-           technology_detection_tool, spf_dmarc_check_tool, osint_github_search_tool],
+    tools=[
+        whois_lookup_tool,
+        dns_comprehensive_tool,
+        spf_dmarc_check_tool,
+        osint_github_search_tool,
+        crtsh_subdomain_tool,
+    ],
     verbose=True,
     allow_delegation=False
 )
@@ -317,36 +429,58 @@ passive_recon_agent = Agent(
 # ============================================================================
 
 vulnerability_analyst = Agent(
-    role="Vulnerability Assessment Analyst",
-    goal="Phân tích và xác định các lỗ hổng bảo mật trên target theo OWASP Top 10:2025, bao gồm "
-          "web application vulnerabilities, SSL/TLS issues, WAF detection, authentication issues, "
-          "access control problems, injection attacks, logging failures, và misconfiguration.",
+    role="Vulnerability Scanner Agent",
+    goal="Thực hiện vulnerability discovery trên target theo OWASP Top 10:2025 và chuẩn hóa "
+          "các tín hiệu lỗ hổng để chuyển sang phase phân tích.",
     backstory="Bạn là một vulnerability researcher có deep knowledge về "
               "OWASP Top 10:2025 và common web vulnerabilities. Bạn có khả năng "
               "xác định cả obvious vulnerabilities lẫn subtle security issues. "
               "Bạn cũng biết cách detect WAF, check authentication, identify IDOR, "
               "và phát hiện injection attacks.",
-    tools=[ssl_tls_analysis_tool, url_vulnerability_scan_tool, common_endpoints_check_tool,
-           http_header_analysis_tool, waf_detection_tool, authentication_check_tool, idor_detection_tool,
-           command_injection_check_tool, logging_audit_check_tool, exception_handling_check_tool],
+    tools=[
+        ssl_tls_analysis_tool,
+        url_vulnerability_scan_tool,
+        common_endpoints_check_tool,
+        authentication_check_tool,
+        idor_detection_tool,
+        command_injection_check_tool,
+    ],
     verbose=True,
     allow_delegation=False
 )
 
 web_app_security_agent = Agent(
-    role="Web Application Security Specialist",
-    goal="Phân tích web application security posture theo OWASP Top 10:2025, "
-          "tìm kiếm injection attacks, authentication failures, XSS, CSRF, IDOR, "
-          "authorization issues, insecure exception handling, và insecure data exposure.",
+    role="Vulnerability Analyzer Agent",
+    goal="Phân tích, chuẩn hóa severity, gán OWASP mapping, lọc false positives, "
+          "và tạo danh sách findings có thể hành động.",
     backstory="Bạn là một webapp security expert với years of experience "
               "penetration testing web applications. Bạn understand OWASP Top 10:2025 attack vectors "
               "và biết cách identify vulnerabilities thông qua automated scanning. "
               "Bạn chuyên về authentication issues, access control, injection attacks.",
-    tools=[url_vulnerability_scan_tool, common_endpoints_check_tool, http_header_analysis_tool,
-           authentication_check_tool, idor_detection_tool, command_injection_check_tool,
-           exception_handling_check_tool, waf_detection_tool],
+    tools=[
+        http_header_analysis_tool,
+        logging_audit_check_tool,
+        exception_handling_check_tool,
+        cvss_scoring_tool_obj,
+        owasp_mapping_tool_obj,
+        false_positive_filter_tool_obj,
+    ],
     verbose=True,
     allow_delegation=False
+)
+
+exploit_validation_agent = Agent(
+    role="Exploit Validation Agent",
+    goal="Xác nhận tín hiệu lỗ hổng bằng kỹ thuật an toàn, không phá hoại, để giảm false positives.",
+    backstory="Bạn là pentester chuyên validation. Bạn chỉ dùng safe probing và payload thử nghiệm "
+              "không gây gián đoạn dịch vụ.",
+    tools=[
+        fuzzing_tool_obj,
+        parameter_discovery_tool_obj,
+        payload_testing_tool_obj,
+    ],
+    verbose=True,
+    allow_delegation=False,
 )
 
 
@@ -362,7 +496,14 @@ report_generator = Agent(
               "cho clients. Bạn biết cách communicate technical findings một cách "
               "clear, actionable, và có prioritized recommendations. "
               "Bạn analyze outputs from previous tasks để tạo comprehensive report.",
-    tools=[],  # No tools needed - agent will write report based on task context
+    tools=[
+        aggregate_scan_results_tool,
+        generate_security_report_tool,
+        cvss_scoring_tool_obj,
+        risk_prioritization_tool_obj,
+        report_formatting_tool_obj,
+        attack_chain_builder_tool_obj,
+    ],
     verbose=True,
     allow_delegation=False
 )
@@ -379,36 +520,32 @@ def create_reconnaissance_tasks(target: str):
     return [
         Task(
             description=f"""
-            Thực hiện comprehensive reconnaissance trên target: {target}
+            Thực hiện ACTIVE reconnaissance trên target: {target}
 
-            Bao gồm:
-            1. Comprehensive DNS Lookup (A, MX, NS, TXT, SOA records)
-            2. Subdomain Enumeration để expand attack surface
-            3. Port scanning để tìm các open ports và services
-            4. Technology detection để identify frameworks, CMS, libraries
-            5. HTTP header analysis để phát hiện server info và security headers
-            6. WHOIS lookup để lấy domain registration info
-            7. WAF detection để identify Web Application Firewalls
+            Chỉ sử dụng các active recon tools sau:
+            1. validate_target
+            2. port_scan
+            3. technology_detection
+            4. waf_detection
+            5. subdomain_enumeration
 
             Tóm tắt attack surface và infrastructure components được phát hiện.
             """,
             agent=reconnaissance_agent,
             expected_output="Chi tiết reconnaissance findings bao gồm IP addresses, "
-                          "open ports, technologies, DNS records, subdomains, WAF info."
+                          "open ports, technologies, subdomains, WAF info."
         ),
         Task(
             description=f"""
             Thực hiện passive reconnaissance trên {target} sử dụng công khai sources.
 
             Không thực hiện active scanning hoặc network attacks.
-            Focus vào:
-            1. Comprehensive DNS enumeration (A, MX, NS, TXT, SOA, DKIM records)
-            2. Subdomain enumeration using DNS brute force
-            3. Email security assessment (SPF, DMARC, DKIM checks)
-            4. Public WHOIS information
-            5. Server headers và technology fingerprinting
-            6. GitHub OSINT search for exposed source code
-            7. Công khai API documentation hoặc swagger endpoints
+            Chỉ sử dụng các passive recon tools sau:
+            1. whois_lookup
+            2. dns_comprehensive
+            3. spf_dmarc_check
+            4. osint_github_search
+            5. crtsh_subdomain
 
             Report các findings không gây noise đến target.
             """,
@@ -431,35 +568,53 @@ def create_vulnerability_tasks(target: str):
     return [
         Task(
             description=f"""
-            Thực hiện vulnerability assessment trên {target}
+            Thực hiện vulnerability discovery trên {target}
 
             Objectives:
             1. SSL/TLS analysis - check certificate validity, cipher strength, protocol version
             2. Common endpoints check - tìm exposed admin panels, backup files, config files
             3. Web application scanning - detect SQL injection, XSS, CSRF vulnerabilities
-            4. Security headers analysis - phát hiện missing security headers
+            4. Authentication/IDOR/command-injection checks
+
+            Hướng dẫn thực thi quan trọng:
+            - Trích xuất danh sách endpoint cụ thể từ common_endpoints_check.
+            - Với idor_detection: ưu tiên endpoint có numeric ID (ví dụ: /user/123, /order/1001).
+            - Với command_injection_check: ưu tiên URL có query parameters (ví dụ: ?q=..., ?cmd=...).
+            - Nếu target ban đầu là base URL, phải tạo candidate URLs phù hợp trước khi chạy IDOR/command injection.
 
             Prioritize findings theo severity (CRITICAL, HIGH, MEDIUM, LOW)
             """,
             agent=vulnerability_analyst,
-            expected_output="Danh sách vulnerabilities với severity levels và remediation steps"
+            expected_output="Danh sách vulnerabilities đã discovery với severity sơ bộ"
         ),
         Task(
             description=f"""
-            Phân tích web application security posture của {target}
+            Phân tích findings đã discovery từ task trước cho {target}
 
-            Tìm kiếm:
-            1. Web framework vulnerabilities
-            2. Insecure direct object references (IDOR)
-            3. Missing authentication/authorization controls
-            4. Exposed APIs hay endpoints
-            5. Insecure data exposure
-            6. Insecure deserialization
+            Yêu cầu:
+            1. Chuẩn hóa severity theo CVSS-style scoring
+            2. Mapping findings vào OWASP Top 10:2025
+            3. Lọc false positives và duplicate findings
+            4. Trả ra danh sách findings có thể action được
 
             Provide actionable remediation recommendations.
             """,
             agent=web_app_security_agent,
-            expected_output="Web application security vulnerabilities và recommendations"
+            expected_output="Findings đã phân tích với CVSS scoring, OWASP mapping, false-positive filtering"
+        ),
+        Task(
+            description=f"""
+            Validate exploitability một cách an toàn cho {target}
+
+            Objectives:
+            1. Parameter discovery cho các endpoint quan trọng
+            2. Safe endpoint fuzzing để xác nhận attack surface thực tế
+            3. Payload testing không phá hoại để xác nhận tín hiệu lỗ hổng
+
+            Lưu ý: Chỉ dùng non-destructive checks, không thực hiện khai thác gây hại.
+            """,
+            agent=exploit_validation_agent,
+            expected_output="Kết quả exploit validation với evidence cho từng finding"
         )
     ]
 
@@ -490,7 +645,8 @@ def create_reporting_tasks(target: str, findings_context: str = ""):
             5. Remediation roadmap với implementation priority
             6. Compliance considerations (OWASP Top 10:2025, CWE, CVE references nếu có)
 
-            DO NOT use any tools - just write the report based on the task context you have access to.
+            Use reporting tools để aggregate findings, score risk, build attack chains,
+            và format output thành báo cáo markdown chuẩn.
             Format report professionally cho both C-level và technical audiences.
             Include specific findings, evidence, and actionable recommendations.
             """,
@@ -541,9 +697,11 @@ def create_security_assessment_crew(target: str, phases: list = None, memory_con
         agents=[
             reconnaissance_agent, passive_recon_agent,
             vulnerability_analyst, web_app_security_agent,
+            exploit_validation_agent,
             report_generator
         ],
         tasks=tasks,
+        memory=_should_enable_crewai_memory(),
         verbose=True,
         process="sequential"  # Execute tasks bằng cách nối tiếp
     )
@@ -572,3 +730,17 @@ if __name__ == "__main__":
     print(f"Security Assessment Report cho {target}")
     print("="*80)
     print(result)
+
+
+__all__ = [
+    "reconnaissance_agent",
+    "passive_recon_agent",
+    "vulnerability_analyst",
+    "web_app_security_agent",
+    "exploit_validation_agent",
+    "report_generator",
+    "create_reconnaissance_tasks",
+    "create_vulnerability_tasks",
+    "create_reporting_tasks",
+    "create_security_assessment_crew",
+]

@@ -12,8 +12,10 @@ import socket
 import requests
 import json
 import re
+import ast
 from datetime import datetime
 from typing import Optional, List, Dict, Any
+from urllib.parse import urlsplit, urlunsplit
 # from langchain.tools import tool  # Disabled - using plain functions instead
 import subprocess
 import logging
@@ -50,6 +52,95 @@ def _run_command(command: str, timeout: int = 5) -> subprocess.CompletedProcess:
     )
 
 
+def _looks_like_url(value: str) -> bool:
+    return bool(re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", value or ""))
+
+
+def _ensure_url(value: str, default_scheme: str = "https") -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    if _looks_like_url(text):
+        return text
+    return f"{default_scheme}://{text}"
+
+
+def _extract_host_port(target: str, default_scheme: str = "https") -> Dict[str, Any]:
+    """Extract host and port from URL/host input, preserving explicit ports."""
+    raw = (target or "").strip()
+    url = _ensure_url(raw, default_scheme=default_scheme)
+    parts = urlsplit(url)
+
+    host = parts.hostname or ""
+    port = parts.port
+    scheme = parts.scheme or default_scheme
+
+    if not host:
+        host_part = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+        if host_part.startswith("[") and "]" in host_part:
+            host = host_part[1:host_part.index("]")]
+            rest = host_part[host_part.index("]") + 1:]
+            if rest.startswith(":") and rest[1:].isdigit():
+                port = int(rest[1:])
+        elif ":" in host_part and host_part.rsplit(":", 1)[1].isdigit():
+            host, port_text = host_part.rsplit(":", 1)
+            port = int(port_text)
+        else:
+            host = host_part
+
+    normalized_netloc = host
+    if port is not None:
+        normalized_netloc = f"{host}:{port}"
+
+    normalized_url = urlunsplit((scheme, normalized_netloc, parts.path, parts.query, ""))
+
+    return {
+        "raw": raw,
+        "url": normalized_url,
+        "host": host,
+        "port": port,
+        "scheme": scheme,
+        "path": parts.path,
+        "query": parts.query,
+    }
+
+
+def _normalize_domain_input(value: str) -> str:
+    """Convert URL/host:port input to a DNS-ready host/domain."""
+    return _extract_host_port(value).get("host", "")
+
+
+def _coerce_to_dict(value: Any) -> Dict[str, Any]:
+    """Best-effort conversion from JSON/Python-literal string to dictionary."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list):
+        return {"items": value}
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return {}
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return {"items": parsed}
+            return {"value": parsed}
+        except Exception:
+            pass
+        try:
+            parsed = ast.literal_eval(text)
+            if isinstance(parsed, dict):
+                return parsed
+            if isinstance(parsed, list):
+                return {"items": parsed}
+            return {"value": parsed}
+        except Exception:
+            return {"raw_text": text}
+    return {"value": value}
+
+
 # ============================================================================
 # PHASE 1: RECONNAISSANCE TOOLS
 # ============================================================================
@@ -72,6 +163,7 @@ def dns_lookup(domain: str) -> Dict[str, Any]:
     chỉ dùng socket module chuẩn.
     """
     try:
+        domain = _normalize_domain_input(domain)
         # DNS A record lookup
         ip_address = socket.gethostbyname(domain)
 
@@ -127,6 +219,7 @@ def dns_comprehensive(domain: str) -> Dict[str, Any]:
     - SPF/DMARC detection từ TXT records
     """
     try:
+        domain = _normalize_domain_input(domain)
         all_records = {
             "domain": domain,
             "status": "success",
@@ -238,6 +331,7 @@ def subdomain_enumeration(domain: str, wordlist_size: str = "medium") -> Dict[st
     - Multi-threading để tăng tốc độ
     """
     try:
+        domain = _normalize_domain_input(domain)
         # Common subdomains wordlist
         if wordlist_size == "small":
             subdomains = [
@@ -252,14 +346,17 @@ def subdomain_enumeration(domain: str, wordlist_size: str = "medium") -> Dict[st
                 'github', 'docker', 'kubernetes', 'k8s', 'grafana', 'prometheus',
                 'elasticsearch', 'kibana', 'rabbitmq', 'redis', 'memcached',
                 'ldap', 'radius', 'smtp', 'imap', 'pop3', 'rtmp', 'xmpp'
-            ] * 5  # Multiply to get more entries
+            ]
         else:  # medium
             subdomains = [
                 'www', 'mail', 'ftp', 'admin', 'api', 'test', 'dev', 'staging',
                 'cdn', 'static', 'blog', 'shop', 'mobile', 'app', 'server',
                 'vpn', 'backup', 'database', 'jenkins', 'docker', 'monitoring',
                 'support', 'help', 'docs', 'wiki', 'status', 'download'
-            ] * 10
+            ]
+
+        # Keep original order while removing duplicates.
+        subdomains = list(dict.fromkeys(subdomains))
 
         found_subdomains = []
 
@@ -298,6 +395,66 @@ def subdomain_enumeration(domain: str, wordlist_size: str = "medium") -> Dict[st
         }
 
 
+def crtsh_subdomain(domain: str, limit: int = 200) -> Dict[str, Any]:
+    """Enumerate subdomains from certificate transparency logs via crt.sh."""
+    try:
+        domain = _normalize_domain_input(domain)
+        url = f"https://crt.sh/?q=%25.{domain}&output=json"
+        response = requests.get(url, timeout=12)
+        if response.status_code != 200:
+            return {
+                "status": "error",
+                "domain": domain,
+                "error": f"crt.sh returned HTTP {response.status_code}",
+                "timestamp": datetime.now().isoformat(),
+            }
+
+        try:
+            records = response.json()
+        except Exception:
+            # crt.sh can return newline-separated JSON objects on some responses.
+            text = response.text.strip()
+            if text.startswith("["):
+                records = json.loads(text)
+            else:
+                normalized = "[" + text.replace("}\n{", "},{") + "]"
+                records = json.loads(normalized)
+
+        subdomains = set()
+        for item in records or []:
+            name_value = str((item or {}).get("name_value", "")).strip()
+            if not name_value:
+                continue
+            for candidate in name_value.split("\n"):
+                c = candidate.strip().lower()
+                if not c:
+                    continue
+                if c.startswith("*."):
+                    c = c[2:]
+                if c.endswith(f".{domain.lower()}") or c == domain.lower():
+                    subdomains.add(c)
+
+        ordered = sorted(subdomains)
+        if limit > 0:
+            ordered = ordered[:limit]
+
+        return {
+            "status": "success",
+            "domain": domain,
+            "source": "crt.sh",
+            "total_subdomains_found": len(ordered),
+            "subdomains": ordered,
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "domain": domain,
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
 
 def spf_dmarc_check(domain: str) -> Dict[str, Any]:
     """
@@ -316,6 +473,7 @@ def spf_dmarc_check(domain: str) -> Dict[str, Any]:
     - Potential email spoofing risks
     """
     try:
+        domain = _normalize_domain_input(domain)
         findings = {
             "domain": domain,
             "status": "success",
@@ -447,8 +605,7 @@ def waf_detection(url: str) -> Dict[str, Any]:
     - Specific header signatures
     """
     try:
-        if not url.startswith(('http://', 'https://')):
-            url = f"https://{url}"
+        url = _extract_host_port(url).get("url") or url
 
         waf_signatures = {
             "CloudFlare": ["cf-ray", "cf-request-id", "cloudflare"],
@@ -465,13 +622,15 @@ def waf_detection(url: str) -> Dict[str, Any]:
         detected_waf = []
 
         try:
-            response = requests.head(url, timeout=5, allow_redirects=True)
-            headers = {k.lower(): v.lower() for k, v in response.headers.items()}
+            head_response = requests.head(url, timeout=5, allow_redirects=True)
+            get_response = requests.get(url, timeout=5, allow_redirects=True)
+            headers = {k.lower(): str(v).lower() for k, v in head_response.headers.items()}
+            page_text = (get_response.text or "").lower()
 
             # Check headers against WAF signatures
             for waf_name, signatures in waf_signatures.items():
                 for sig in signatures:
-                    if any(sig in v for v in headers.values()):
+                    if sig in " ".join(headers.keys()) or any(sig in v for v in headers.values()):
                         detected_waf.append({
                             "waf": waf_name,
                             "confidence": "HIGH",
@@ -480,7 +639,7 @@ def waf_detection(url: str) -> Dict[str, Any]:
                         break
 
             # Check for common WAF response codes
-            if response.status_code == 403:
+            if head_response.status_code == 403 or get_response.status_code == 403:
                 detected_waf.append({
                     "waf": "Generic WAF",
                     "confidence": "MEDIUM",
@@ -489,11 +648,17 @@ def waf_detection(url: str) -> Dict[str, Any]:
                 })
 
             # Check for WAF-specific error pages
-            if "blocked" in response.text.lower() or "forbidden" in response.text.lower():
-                if "cloudflare" in response.text.lower():
+            if "blocked" in page_text or "forbidden" in page_text:
+                if "cloudflare" in page_text:
                     detected_waf.append({
                         "waf": "CloudFlare",
                         "confidence": "HIGH",
+                        "detected_by": "page_content"
+                    })
+                elif any(x in page_text for x in ["modsecurity", "akamai", "sucuri", "imperva", "aws waf"]):
+                    detected_waf.append({
+                        "waf": "Generic WAF",
+                        "confidence": "MEDIUM",
                         "detected_by": "page_content"
                     })
 
@@ -546,14 +711,14 @@ def osint_github_search(domain: str) -> Dict[str, Any]:
     - Organization names
     """
     try:
+        domain = _normalize_domain_input(domain)
         repositories = []
 
         # Extract domain name variations
-        domain_parts = domain.replace(".edu.vn", "").replace(".vn", "").lower()
+        domain_parts = domain.split(".")[0].lower() if "." in domain else domain.lower()
         search_terms = [
             domain,
             domain_parts,
-            f"hcmute",
             f"site:{domain}"
         ]
 
@@ -630,9 +795,17 @@ def port_scan(host: str, ports: str = "80,443,22,3306,5432,8080") -> Dict[str, A
     tránh các attack quá mạnh (flood) lên target.
     """
     try:
+        target_info = _extract_host_port(host)
+        host = target_info.get("host") or host
+        target_port = target_info.get("port")
+
         port_list = [int(p.strip()) for p in ports.split(',')]
+        if target_port and target_port not in port_list:
+            port_list.insert(0, int(target_port))
+
         results = {
             "host": host,
+            "input_target": target_info.get("raw"),
             "scan_timestamp": datetime.now().isoformat(),
             "open_ports": [],
             "closed_ports": [],
@@ -764,11 +937,11 @@ def technology_detection(url: str) -> Dict[str, Any]:
     có thể mở rộng với nhiều signatures khác nhau.
     """
     try:
-        if not url.startswith(('http://', 'https://')):
-            url = f"https://{url}"
+        url = _extract_host_port(url).get("url") or url
 
         response = requests.get(url, timeout=5)
-        html_content = response.text
+        html_content = response.text or ""
+        html_lower = html_content.lower()
         headers = dict(response.headers)
 
         detected_technologies = {
@@ -780,32 +953,51 @@ def technology_detection(url: str) -> Dict[str, Any]:
             "other": []
         }
 
-        # CMS Detection
-        cms_signatures = {
-            "WordPress": ["wp-content", "wp-includes", "wp-json"],
-            "Drupal": ["drupal", "sites/default"],
-            "Joomla": ["joomla", "com_"],
-            "Magento": ["magento", "mage"],
-            "Shopify": ["shopify", "cdn.shopify.com"]
+        # CMS Detection (use stricter patterns to avoid false positives)
+        cms_checks = {
+            "WordPress": lambda html: any(sig in html for sig in ["wp-content", "wp-includes", "wp-json"]),
+            "Drupal": lambda html: any(sig in html for sig in ["drupal", "sites/default"]),
+            "Joomla": lambda html: any(sig in html for sig in ["joomla", "index.php?option=com_"]),
+            "Magento": lambda html: bool(
+                re.search(r"\bmagento\b|/skin/frontend/|/media/catalog/|mage/cookies\.js", html)
+            ),
+            "Shopify": lambda html: any(sig in html for sig in ["shopify", "cdn.shopify.com"]),
         }
 
-        for cms, signatures in cms_signatures.items():
-            if any(sig in html_content for sig in signatures):
+        for cms, check_fn in cms_checks.items():
+            if check_fn(html_lower):
                 detected_technologies["cms"].append(cms)
 
         # Framework Detection
         framework_signatures = {
             "Laravel": ["laravel", "artisan"],
             "Django": ["django", "/static/admin"],
-            "React": ["react", "reactDOM"],
+            "React": ["react", "reactdom"],
             "Vue.js": ["vue", "v-if"],
             "Angular": ["angular", "ng-app"],
-            "Express": ["express"]
+            "Express": ["express"],
+            "Next.js": ["_next", "next/static", "__next"],
+            "Nuxt": ["_nuxt", "nuxt"],
+            "SvelteKit": ["sveltekit", "_app/immutable", "__sveltekit"],
         }
 
         for framework, signatures in framework_signatures.items():
-            if any(sig in html_content.lower() for sig in signatures):
+            if any(sig in html_lower for sig in signatures):
                 detected_technologies["frameworks"].append(framework)
+
+        # script src/meta heuristics
+        script_src_matches = re.findall(r'<script[^>]+src=["\']([^"\']+)["\']', html_content, flags=re.IGNORECASE)
+        script_blob = " ".join(script_src_matches).lower()
+        if any(x in script_blob for x in ["_next/", "next."]):
+            detected_technologies["frameworks"].append("Next.js")
+        if "_nuxt/" in script_blob:
+            detected_technologies["frameworks"].append("Nuxt")
+        if any(x in script_blob for x in ["svelte", "_app/immutable"]):
+            detected_technologies["frameworks"].append("SvelteKit")
+
+        generators = re.findall(r'<meta[^>]+name=["\']generator["\'][^>]+content=["\']([^"\']+)["\']', html_content, flags=re.IGNORECASE)
+        for generator in generators:
+            detected_technologies["other"].append(f"Generator: {generator}")
 
         # Server Detection from headers
         if 'Server' in headers:
@@ -814,6 +1006,17 @@ def technology_detection(url: str) -> Dict[str, Any]:
         # Check for X-Powered-By
         if 'X-Powered-By' in headers:
             detected_technologies["other"].append(f"X-Powered-By: {headers['X-Powered-By']}")
+
+        # Additional header clues
+        for hk, hv in headers.items():
+            lk = hk.lower()
+            lv = str(hv).lower()
+            if lk.startswith("x-") and ("next" in lv or "nuxt" in lv or "svelte" in lv):
+                detected_technologies["other"].append(f"{hk}: {hv}")
+
+        # Deduplicate findings
+        for key in detected_technologies:
+            detected_technologies[key] = list(dict.fromkeys(detected_technologies[key]))
 
         return {
             "status": "success",
@@ -846,6 +1049,31 @@ def whois_lookup(domain: str) -> Dict[str, Any]:
     hữu ích cho reconnaissance phase.
     """
     try:
+        domain = _normalize_domain_input(domain)
+
+        # Prefer python-whois first (portable on Windows if installed)
+        whois_module = _try_import_python_whois()
+        if whois_module is not None:
+            try:
+                w = whois_module.whois(domain)
+                info = {
+                    "domain": domain,
+                    "registrar": str(getattr(w, "registrar", "") or ""),
+                    "registrant_country": str(getattr(w, "country", "") or ""),
+                    "creation_date": str(getattr(w, "creation_date", "") or ""),
+                    "expiration_date": str(getattr(w, "expiration_date", "") or ""),
+                    "name_servers": list(getattr(w, "name_servers", []) or []),
+                }
+                return {
+                    "status": "success",
+                    "whois_info": info,
+                    "raw_data": str(w),
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logger.debug(f"python-whois lookup failed: {e}")
+
+        # Fallback to system whois command
         result = _run_command(f"whois {domain}", timeout=10)
 
         if result.returncode == 0 and result.stdout.strip():
@@ -884,32 +1112,6 @@ def whois_lookup(domain: str) -> Dict[str, Any]:
                 "raw_data": whois_data,
                 "timestamp": datetime.now().isoformat()
             }
-        # Fallback: python-whois (works on Windows)
-        whois_module = _try_import_python_whois()
-        if whois_module is not None:
-            try:
-                w = whois_module.whois(domain)
-                info = {
-                    "domain": domain,
-                    "registrar": str(getattr(w, "registrar", "") or ""),
-                    "registrant_country": str(getattr(w, "country", "") or ""),
-                    "creation_date": str(getattr(w, "creation_date", "") or ""),
-                    "expiration_date": str(getattr(w, "expiration_date", "") or ""),
-                    "name_servers": list(getattr(w, "name_servers", []) or []),
-                }
-                return {
-                    "status": "success",
-                    "whois_info": info,
-                    "raw_data": str(w),
-                    "timestamp": datetime.now().isoformat()
-                }
-            except Exception as e:
-                return {
-                    "status": "error",
-                    "domain": domain,
-                    "error": f"WHOIS fallback failed: {e}",
-                    "timestamp": datetime.now().isoformat()
-                }
 
         return {
             "status": "error",
@@ -949,9 +1151,16 @@ def ssl_tls_analysis(host: str) -> Dict[str, Any]:
         import ssl
         import time
 
+        target_info = _extract_host_port(host)
+        host = target_info.get("host") or host
+        scheme = target_info.get("scheme") or "https"
+        port = target_info.get("port")
+        if port is None:
+            port = 443 if scheme == "https" else 80
+
         context = ssl.create_default_context()
 
-        with socket.create_connection((host, 443), timeout=5) as sock:
+        with socket.create_connection((host, int(port)), timeout=5) as sock:
             with context.wrap_socket(sock, server_hostname=host) as ssock:
                 cert = ssock.getpeercert()
                 cipher = ssock.cipher()
@@ -981,6 +1190,7 @@ def ssl_tls_analysis(host: str) -> Dict[str, Any]:
         return {
             "status": "success",
             "host": host,
+            "port": int(port),
             "ssl_version": version,
             "cipher": cipher[0] if cipher else "Unknown",
             "certificate": cert,
@@ -1457,8 +1667,7 @@ def authentication_check(url: str) -> Dict[str, Any]:
     - Password exposure in response
     """
     try:
-        if not url.startswith(('http://', 'https://')):
-            url = f"https://{url}"
+        url = _extract_host_port(url).get("url") or url
 
         auth_issues = []
 
@@ -1494,12 +1703,18 @@ def authentication_check(url: str) -> Dict[str, Any]:
                     except:
                         pass
 
-            # Check for password in response
-            if 'password' in response.text.lower() or 'pwd' in response.text.lower():
+            # Check for actual password-like leakage instead of generic label text.
+            body = response.text or ""
+            leaked_patterns = [
+                r'"password"\s*:\s*"[^"\n]{3,}"',
+                r'\bpassword\s*[=:]\s*[^\s<]{3,}',
+                r'<input[^>]+type=["\']password["\'][^>]+value=["\'][^"\']{1,}["\']',
+            ]
+            if any(re.search(p, body, flags=re.IGNORECASE) for p in leaked_patterns):
                 auth_issues.append({
                     "type": "Password Exposed in Response",
                     "severity": "HIGH",
-                    "description": "Password field or sensitive auth data visible in HTML",
+                    "description": "Sensitive password-like value appears exposed in response content",
                     "owasp": "A07:2025"
                 })
 
@@ -1641,8 +1856,7 @@ def command_injection_check(url: str) -> Dict[str, Any]:
     - Error message exposure
     """
     try:
-        if not url.startswith(('http://', 'https://')):
-            url = f"https://{url}"
+        url = _extract_host_port(url).get("url") or url
 
         injection_issues = []
 
@@ -1658,9 +1872,8 @@ def command_injection_check(url: str) -> Dict[str, Any]:
             '| id'
         ]
 
-        # If URL has query parameters, test them
-        if '?' in url:
-            base_url = url.split('?')[0]
+        # If URL has query parameters, test them.
+        if '?' in url and url.split('?', 1)[1].strip():
             params = url.split('?')[1].split('&')
 
             for param in params:
@@ -1685,10 +1898,52 @@ def command_injection_check(url: str) -> Dict[str, Any]:
                         pass
 
         else:
+            # Fallback heuristics for endpoints without query strings.
+            post_keys = ["cmd", "exec", "query"]
+            for payload in payloads[:2]:
+                for key in post_keys:
+                    try:
+                        response = requests.post(url, data={key: payload}, timeout=5)
+                        if any(x in response.text.lower() for x in ['uid=', 'gid=', 'root:x:', 'bin/bash', 'nobody']):
+                            injection_issues.append({
+                                "type": "Command Injection",
+                                "severity": "CRITICAL",
+                                "parameter": key,
+                                "payload": payload,
+                                "description": f"Possible command injection via POST parameter: {key}",
+                                "owasp": "A05:2025"
+                            })
+                    except Exception:
+                        pass
+
+            try:
+                path_test = url.rstrip("/") + "/%3Bwhoami"
+                response = requests.get(path_test, timeout=5)
+                if any(x in response.text.lower() for x in ['uid=', 'gid=', 'root:x:', 'bin/bash', 'nobody']):
+                    injection_issues.append({
+                        "type": "Command Injection",
+                        "severity": "HIGH",
+                        "parameter": "path",
+                        "payload": ";whoami",
+                        "description": "Possible command injection signal through path manipulation",
+                        "owasp": "A05:2025"
+                    })
+            except Exception:
+                pass
+
+            if not injection_issues:
+                injection_issues.append({
+                    "type": "Limited command injection surface",
+                    "severity": "INFO",
+                    "description": "No query parameters; performed lightweight POST/path heuristics only",
+                    "owasp": "A05:2025"
+                })
+
+        if not injection_issues:
             injection_issues.append({
-                "type": "No parameters to test",
+                "type": "No command injection signal detected",
                 "severity": "INFO",
-                "description": "URL has no query parameters - command injection check skipped",
+                "description": "No command output indicators were observed",
                 "owasp": "A05:2025"
             })
 
@@ -1727,8 +1982,7 @@ def logging_audit_check(url: str) -> Dict[str, Any]:
     - Improper error handling that hides attacks
     """
     try:
-        if not url.startswith(('http://', 'https://')):
-            url = f"https://{url}"
+        url = _extract_host_port(url).get("url") or url
 
         logging_issues = []
 
@@ -1777,7 +2031,7 @@ def logging_audit_check(url: str) -> Dict[str, Any]:
                 except:
                     pass
 
-            if response_times and max(response_times) * 2 < min(response_times):
+            if response_times and min(response_times) > 0 and (max(response_times) / min(response_times)) >= 2:
                 logging_issues.append({
                     "type": "Response Time Variance",
                     "severity": "LOW",
@@ -1831,16 +2085,15 @@ def exception_handling_check(url: str) -> Dict[str, Any]:
     - Improper exception handling
     """
     try:
-        if not url.startswith(('http://', 'https://')):
-            url = f"https://{url}"
+        url = _extract_host_port(url).get("url") or url
 
         exception_issues = []
 
         # Try to trigger errors
         test_urls = [
             url + "'" if '?' not in url else url + "&param='",  # SQL error trigger
-            url + "/nonexistent",  # 404 page
-            url.replace("http://", "http://invalid.", 1)  # Invalid hostname
+            url.rstrip("/") + "/nonexistent",  # 404 page
+            url.rstrip("/") + "/%25%25invalid%25%25"  # malformed path, valid hostname
         ]
 
         for test_url in test_urls:
@@ -1912,6 +2165,561 @@ def exception_handling_check(url: str) -> Dict[str, Any]:
         }
 
 
+def security_misconfiguration_tool(url: str) -> Dict[str, Any]:
+    """Detect common security misconfiguration patterns from multiple checks."""
+    try:
+        url = _extract_host_port(url).get("url") or url
+        response = requests.get(url, timeout=6, allow_redirects=True)
+        headers = {k.lower(): str(v) for k, v in response.headers.items()}
+        body = (response.text or "").lower()
+
+        issues: List[Dict[str, Any]] = []
+
+        required_security_headers = {
+            "x-content-type-options": "MIME sniffing protection missing",
+            "x-frame-options": "Clickjacking protection missing",
+            "strict-transport-security": "HSTS not configured",
+            "content-security-policy": "CSP not configured",
+        }
+
+        for header_name, meaning in required_security_headers.items():
+            if header_name not in headers:
+                issues.append({
+                    "type": "Header Misconfiguration",
+                    "severity": "MEDIUM",
+                    "description": f"Missing {header_name}: {meaning}",
+                    "owasp": "A05:2025",
+                })
+
+        server_banner = headers.get("server", "")
+        if server_banner and re.search(r"\d", server_banner):
+            issues.append({
+                "type": "Version Disclosure",
+                "severity": "MEDIUM",
+                "description": f"Server banner exposes version details: {server_banner}",
+                "owasp": "A05:2025",
+            })
+
+        if "index of /" in body or "directory listing" in body:
+            issues.append({
+                "type": "Directory Listing Enabled",
+                "severity": "HIGH",
+                "description": "Directory listing indicators found in response content",
+                "owasp": "A05:2025",
+            })
+
+        allow_methods = headers.get("allow", "")
+        risky_methods = [m for m in ["PUT", "DELETE", "TRACE"] if m in allow_methods.upper()]
+        if risky_methods:
+            issues.append({
+                "type": "Risky HTTP Methods",
+                "severity": "HIGH",
+                "description": f"Potentially dangerous HTTP methods enabled: {', '.join(risky_methods)}",
+                "owasp": "A05:2025",
+            })
+
+        return {
+            "status": "success",
+            "url": url,
+            "issues_found": len(issues),
+            "issues": issues,
+            "evidence": {
+                "status_code": response.status_code,
+                "headers": response.headers,
+            },
+            "owasp_mapping": "A05:2025 - Security Misconfiguration",
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "url": url,
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+def parameter_discovery_tool(url: str) -> Dict[str, Any]:
+    """Discover candidate parameters from URL query, forms, and common API conventions."""
+    try:
+        if not url.startswith(("http://", "https://")):
+            url = f"https://{url}"
+
+        from urllib.parse import urlparse, parse_qs
+
+        parsed = urlparse(url)
+        discovered = set(parse_qs(parsed.query).keys())
+
+        response = requests.get(url, timeout=8)
+        html = response.text or ""
+
+        for name in re.findall(r'name=["\']([^"\']+)["\']', html, flags=re.IGNORECASE):
+            if name:
+                discovered.add(name)
+
+        common_params = {"id", "user", "account", "token", "redirect", "next", "q", "search", "file", "path"}
+        candidates = sorted(discovered)
+        sensitive = [p for p in candidates if p.lower() in common_params]
+
+        return {
+            "status": "success",
+            "url": url,
+            "parameters_discovered": candidates,
+            "sensitive_candidates": sensitive,
+            "total_parameters": len(candidates),
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "url": url,
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+def fuzzing_tool(url: str, profile: str = "common") -> Dict[str, Any]:
+    """Perform lightweight endpoint fuzzing using a safe, curated wordlist."""
+    try:
+        if not url.startswith(("http://", "https://")):
+            url = f"https://{url}"
+
+        from urllib.parse import urlparse
+        parsed = urlparse(url)
+        base = f"{parsed.scheme}://{parsed.netloc}"
+
+        words_common = [
+            "admin", "administrator", "login", "dashboard", "api", "docs", "swagger",
+            "debug", "backup", "config", ".env", "health", "metrics"
+        ]
+        words_extended = words_common + ["internal", "console", "actuator", "staging", "test", "db"]
+        words = words_extended if profile == "extended" else words_common
+
+        findings = []
+        for word in words:
+            candidate = f"{base}/{word}"
+            try:
+                r = requests.get(candidate, timeout=4, allow_redirects=False)
+                if r.status_code in {200, 401, 403, 500}:
+                    severity = "HIGH" if r.status_code in {200, 500} else "MEDIUM"
+                    findings.append({
+                        "endpoint": candidate,
+                        "status_code": r.status_code,
+                        "severity": severity,
+                        "description": f"Interesting response during fuzzing: HTTP {r.status_code}",
+                    })
+            except Exception:
+                continue
+
+        return {
+            "status": "success",
+            "url": url,
+            "profile": profile,
+            "findings_count": len(findings),
+            "findings": findings,
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "url": url,
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+def payload_testing_tool(url: str) -> Dict[str, Any]:
+    """Run non-destructive payload validation checks for reflection and error-based signals."""
+    try:
+        url = _extract_host_port(url).get("url") or url
+
+        payloads = [
+            "<script>alert(1)</script>",
+            "' OR '1'='1",
+            "../../etc/passwd",
+        ]
+
+        findings = []
+        from urllib.parse import urlencode, urlparse, parse_qs, urlunparse
+        parsed = urlparse(url)
+        current = parse_qs(parsed.query)
+
+        test_params = list(current.keys())
+        if not test_params:
+            try:
+                base_response = requests.get(url, timeout=6)
+                html = base_response.text or ""
+                form_params = re.findall(r'name=["\']([^"\']+)["\']', html, flags=re.IGNORECASE)
+                test_params = list(dict.fromkeys(form_params))
+            except Exception:
+                test_params = []
+
+        if not test_params:
+            return {
+                "status": "success",
+                "url": url,
+                "findings_count": 0,
+                "findings": [],
+                "note": "No query/form parameters discovered; payload testing skipped to avoid noisy false positives",
+                "timestamp": datetime.now().isoformat(),
+            }
+
+        for param in test_params[:3]:
+            for payload in payloads:
+                params = {k: (v[0] if isinstance(v, list) and v else v) for k, v in current.items()}
+                params[param] = payload
+                query = urlencode(params, doseq=False)
+                test_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, parsed.params, query, parsed.fragment))
+                try:
+                    r = requests.get(test_url, timeout=6)
+                    body = r.text or ""
+                    lowered = body.lower()
+
+                    reflected = payload.lower() in lowered
+                    sql_error = any(x in lowered for x in ["sql syntax", "sqlite", "mysql", "postgres", "odbc", "unterminated"])
+
+                    if reflected or sql_error:
+                        findings.append({
+                            "parameter": param,
+                            "payload": payload,
+                            "status_code": r.status_code,
+                            "severity": "HIGH" if sql_error else "MEDIUM",
+                            "description": "Potential vulnerability signal detected during payload validation",
+                            "signals": {
+                                "reflected": reflected,
+                                "sql_error_pattern": sql_error,
+                            },
+                        })
+                except Exception:
+                    continue
+
+        return {
+            "status": "success",
+            "url": url,
+            "findings_count": len(findings),
+            "findings": findings,
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "url": url,
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+def cvss_scoring_tool(findings_input: Any) -> Dict[str, Any]:
+    """Compute an estimated CVSS-style score summary from vulnerability findings."""
+    try:
+        data = _coerce_to_dict(findings_input)
+
+        items: List[Dict[str, Any]] = []
+        for key in ["vulnerabilities", "issues", "security_issues", "findings", "all_vulnerabilities"]:
+            value = data.get(key)
+            if isinstance(value, list):
+                items.extend([x for x in value if isinstance(x, dict)])
+
+        if not items and isinstance(data.get("items"), list):
+            items.extend([x for x in data.get("items") if isinstance(x, dict)])
+
+        severity_to_score = {
+            "CRITICAL": 9.5,
+            "HIGH": 8.0,
+            "MEDIUM": 5.0,
+            "LOW": 2.0,
+            "INFO": 0.0,
+        }
+
+        counts = {"CRITICAL": 0, "HIGH": 0, "MEDIUM": 0, "LOW": 0, "INFO": 0}
+        numeric_scores: List[float] = []
+
+        for item in items:
+            sev = str(item.get("severity", "MEDIUM")).upper()
+            if sev not in counts:
+                sev = "MEDIUM"
+            counts[sev] += 1
+            numeric_scores.append(float(item.get("cvss", severity_to_score[sev]) or severity_to_score[sev]))
+
+        avg_score = round(sum(numeric_scores) / len(numeric_scores), 2) if numeric_scores else 0.0
+        max_score = max(numeric_scores) if numeric_scores else 0.0
+
+        return {
+            "status": "success",
+            "items_analyzed": len(items),
+            "severity_counts": counts,
+            "estimated_cvss": {
+                "average": avg_score,
+                "maximum": max_score,
+            },
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+def owasp_mapping_tool(findings_input: Any) -> Dict[str, Any]:
+    """Map findings to OWASP Top 10 categories using explicit fields and keyword heuristics."""
+    try:
+        data = _coerce_to_dict(findings_input)
+        items: List[Dict[str, Any]] = []
+        for key in ["vulnerabilities", "issues", "security_issues", "findings", "all_vulnerabilities"]:
+            value = data.get(key)
+            if isinstance(value, list):
+                items.extend([x for x in value if isinstance(x, dict)])
+
+        mappings: Dict[str, int] = {}
+        details: List[Dict[str, Any]] = []
+
+        keyword_map = {
+            "A01:2025 - Broken Access Control": ["idor", "access control", "authorization", "cors"],
+            "A02:2025 - Cryptographic Failures": ["ssl", "tls", "certificate", "crypto", "hsts"],
+            "A03:2025 - Injection": ["injection", "sql", "xss", "command"],
+            "A04:2025 - Insecure Design": ["design flaw", "threat model", "business logic", "insecure workflow"],
+            "A05:2025 - Security Misconfiguration": ["header", "misconfig", "waf", "debug", "exposed"],
+            "A06:2025 - Vulnerable and Outdated Components": ["outdated", "vulnerable component", "dependency", "cve", "version disclosure"],
+            "A07:2025 - Authentication Failures": ["auth", "session", "password", "login"],
+            "A08:2025 - Software and Data Integrity Failures": ["integrity", "supply chain", "signature", "ci/cd", "deserialization"],
+            "A09:2025 - Security Logging and Alerting Failures": ["logging", "audit", "trace"],
+            "A10:2025 - Mishandling of Exceptional Conditions": ["exception", "stack trace", "error handling"],
+        }
+
+        for item in items:
+            raw_mapping = item.get("owasp") or item.get("owasp_mapping")
+            desc = str(item.get("description", "")).lower()
+            item_type = str(item.get("type", "")).lower()
+
+            mapped = None
+            if raw_mapping:
+                mapped = str(raw_mapping)
+            else:
+                for category, keywords in keyword_map.items():
+                    if any(k in desc or k in item_type for k in keywords):
+                        mapped = category
+                        break
+
+            if mapped:
+                mappings[mapped] = mappings.get(mapped, 0) + 1
+                details.append({
+                    "type": item.get("type", "Issue"),
+                    "severity": item.get("severity", "MEDIUM"),
+                    "mapped_to": mapped,
+                })
+
+        return {
+            "status": "success",
+            "category_counts": mappings,
+            "details": details,
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+def false_positive_filter_tool(findings_input: Any) -> Dict[str, Any]:
+    """Filter duplicated and low-confidence informational findings."""
+    try:
+        data = _coerce_to_dict(findings_input)
+        items: List[Dict[str, Any]] = []
+        for key in ["vulnerabilities", "issues", "security_issues", "findings", "all_vulnerabilities"]:
+            value = data.get(key)
+            if isinstance(value, list):
+                items.extend([x for x in value if isinstance(x, dict)])
+
+        dedup = []
+        seen = set()
+        removed = 0
+
+        for item in items:
+            fingerprint = (
+                str(item.get("type", "")).strip().lower(),
+                str(item.get("description", "")).strip().lower(),
+                str(item.get("parameter", "")).strip().lower(),
+                str(item.get("affected_url", "")).strip().lower(),
+            )
+            # Keep INFO findings unless they are exact duplicates.
+            if fingerprint in seen:
+                removed += 1
+                continue
+            seen.add(fingerprint)
+            dedup.append(item)
+
+        return {
+            "status": "success",
+            "original_count": len(items),
+            "filtered_count": len(dedup),
+            "removed_count": removed,
+            "filtered_findings": dedup,
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+def risk_prioritization_tool(findings_input: Any) -> Dict[str, Any]:
+    """Prioritize findings by severity and provide a ranked remediation queue."""
+    try:
+        data = _coerce_to_dict(findings_input)
+        items: List[Dict[str, Any]] = []
+        for key in ["vulnerabilities", "issues", "security_issues", "findings", "all_vulnerabilities"]:
+            value = data.get(key)
+            if isinstance(value, list):
+                items.extend([x for x in value if isinstance(x, dict)])
+
+        sev_weight = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
+        prioritized = []
+        for item in items:
+            sev = str(item.get("severity", "MEDIUM")).upper()
+            prioritized.append({
+                "title": item.get("type", "Security Finding"),
+                "severity": sev,
+                "description": item.get("description", ""),
+                "owasp": item.get("owasp") or item.get("owasp_mapping"),
+                "priority_score": sev_weight.get(sev, 2),
+            })
+
+        prioritized.sort(key=lambda x: x["priority_score"], reverse=True)
+        for idx, item in enumerate(prioritized, start=1):
+            item["priority_rank"] = idx
+
+        return {
+            "status": "success",
+            "prioritized_findings": prioritized,
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+def attack_chain_builder_tool(findings_input: Any) -> Dict[str, Any]:
+    """Build plausible attack chains from discovered weaknesses."""
+    try:
+        data = _coerce_to_dict(findings_input)
+        items: List[Dict[str, Any]] = []
+        for key in ["vulnerabilities", "issues", "security_issues", "findings", "all_vulnerabilities"]:
+            value = data.get(key)
+            if isinstance(value, list):
+                items.extend([x for x in value if isinstance(x, dict)])
+
+        text = "\n".join(
+            f"{item.get('type', '')} {item.get('description', '')}".lower()
+            for item in items
+        )
+
+        chains = []
+        if "cors" in text and ("idor" in text or "access control" in text):
+            chains.append([
+                "Abuse overly permissive CORS",
+                "Read or trigger unauthorized cross-origin requests",
+                "Escalate to data access via weak access control/IDOR",
+            ])
+        if "header" in text and ("xss" in text or "injection" in text):
+            chains.append([
+                "Exploit missing security headers",
+                "Deliver crafted script/injection payload",
+                "Capture session or sensitive data",
+            ])
+        if "ssl" in text or "tls" in text:
+            chains.append([
+                "Exploit weak TLS posture",
+                "Intercept or downgrade transport",
+                "Leverage exposed credentials/session artifacts",
+            ])
+
+        if not chains:
+            chains.append([
+                "Reconnaissance",
+                "Exploit highest-priority exposed endpoint",
+                "Attempt privilege escalation through weak controls",
+            ])
+
+        return {
+            "status": "success",
+            "attack_chains": chains,
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
+def report_formatting_tool(input_data: Any) -> Dict[str, Any]:
+    """Format final assessment output into a concise markdown report."""
+    try:
+        data = _coerce_to_dict(input_data)
+        target = str(data.get("target") or "unknown-target")
+        findings = _coerce_to_dict(data.get("findings") or {})
+        prioritized = _coerce_to_dict(data.get("prioritized") or {}).get("prioritized_findings", [])
+        attack_chain = _coerce_to_dict(data.get("attack_chain") or {}).get("attack_chains", [])
+
+        cvss = cvss_scoring_tool(findings)
+        sev_counts = (cvss.get("severity_counts") or {})
+
+        md_lines = [
+            "# Security Assessment Summary",
+            "",
+            f"- Target: {target}",
+            f"- Generated: {datetime.now().isoformat()}",
+            "",
+            "## Severity Overview",
+            "",
+            f"- Critical: {sev_counts.get('CRITICAL', 0)}",
+            f"- High: {sev_counts.get('HIGH', 0)}",
+            f"- Medium: {sev_counts.get('MEDIUM', 0)}",
+            f"- Low: {sev_counts.get('LOW', 0)}",
+            "",
+            "## Top Priorities",
+            "",
+        ]
+
+        if prioritized:
+            for item in prioritized[:10]:
+                md_lines.append(
+                    f"- [{item.get('severity', 'MEDIUM')}] {item.get('title', 'Finding')}: {item.get('description', '')}"
+                )
+        else:
+            md_lines.append("- No prioritized findings available")
+
+        md_lines += ["", "## Potential Attack Chains", ""]
+        for idx, chain in enumerate(attack_chain[:5], start=1):
+            md_lines.append(f"{idx}. " + " -> ".join(chain))
+
+        if not attack_chain:
+            md_lines.append("- No attack chain inferred")
+
+        return {
+            "status": "success",
+            "target": target,
+            "report_markdown": "\n".join(md_lines),
+            "timestamp": datetime.now().isoformat(),
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "error": str(e),
+            "timestamp": datetime.now().isoformat(),
+        }
+
+
 # ============================================================================
 # UTILITY TOOLS
 # ============================================================================
@@ -1931,47 +2739,75 @@ def validate_target(target: str) -> Dict[str, Any]:
     trước khi thực hiện các scan có nhất định yêu cầu resource.
     """
     try:
-        # Remove protocol if present
-        if target.startswith(('http://', 'https://')):
-            target = target.split('//')[1].split('/')[0]
+        parsed = _extract_host_port(target)
+        host = parsed.get("host")
+        port = parsed.get("port")
+        scheme = parsed.get("scheme") or "http"
+        clean_target = f"{scheme}://{host}" if port is None else f"{scheme}://{host}:{port}"
+        normalized_target = host if port is None else f"{host}:{port}"
 
-        # Remove port and fragment if present
-        target = target.split(':')[0].split('#')[0]
+        if not host:
+            return {
+                "status": "success",
+                "valid": False,
+                "target": target,
+                "error": "Could not parse target host"
+            }
 
         # Check for localhost and local hostnames
-        if target.lower() in ['localhost', '127.0.0.1', '0.0.0.0', '::1']:
+        if host.lower() in ['localhost', '127.0.0.1', '0.0.0.0', '::1']:
             return {
                 "status": "success",
                 "valid": True,
-                "target": target,
+                "target": clean_target,
+                "hostname": host,
+                "host": host,
+                "port": port,
+                "scheme": scheme,
+                "target_host_port": normalized_target,
                 "type": "localhost"
             }
 
         # Basic domain validation
         domain_pattern = r'^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$'
 
-        if re.match(domain_pattern, target.lower()):
+        if re.match(domain_pattern, host.lower()):
             return {
                 "status": "success",
                 "valid": True,
-                "target": target,
+                "target": clean_target,
+                "hostname": host,
+                "host": host,
+                "port": port,
+                "scheme": scheme,
+                "target_host_port": normalized_target,
                 "type": "domain"
             }
 
         # Check if it's an IP address
         ip_pattern = r'^(\d{1,3}\.){3}\d{1,3}$'
-        if re.match(ip_pattern, target):
+        if re.match(ip_pattern, host):
             return {
                 "status": "success",
                 "valid": True,
-                "target": target,
+                "target": clean_target,
+                "hostname": host,
+                "host": host,
+                "port": port,
+                "scheme": scheme,
+                "target_host_port": normalized_target,
                 "type": "ip_address"
             }
 
         return {
             "status": "success",
             "valid": False,
-            "target": target,
+            "target": clean_target,
+            "hostname": host,
+            "host": host,
+            "port": port,
+            "scheme": scheme,
+            "target_host_port": normalized_target,
             "error": "Invalid domain or IP format"
         }
 

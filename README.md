@@ -121,6 +121,7 @@ python main.py --target example.com -v
 ### Phase 2: Vulnerability Assessment
 - **vulnerability_analyst**: Tổng quát vulnerability assessment
 - **web_app_security_agent**: Web application focused scanning
+- **exploit_validation_agent**: Safe exploitability validation
 
 ### Phase 3: Reporting
 - **report_generator**: Tạo professional report
@@ -149,7 +150,7 @@ results/
 
 ✓ **Multi-Agent Orchestration**: Crew AI coordinates multiple specialized agents
 ✓ **Flexible Tool System**: 12 configurable tools for different security tasks
-✓ **LLM Agnostic**: Compatible with Claude, GPT, Gemini, etc.
+✓ **Provider Scope (current)**: DeepSeek (default) và OpenAI (OpenAI-compatible)
 ✓ **Context Preservation**: Maintains security context across agent phases
 ✓ **Structured Output**: JSON and report formats for integration
 

@@ -14,7 +14,8 @@ load_dotenv()
 # ===========================================================================
 
 # Chọn LLM provider
-LLM_PROVIDER = os.getenv('LLM_PROVIDER', 'anthropic')  # 'anthropic', 'openai', 'google', 'deepseek'
+# NOTE: agents.py currently supports OpenAI-compatible providers: deepseek, openai.
+LLM_PROVIDER = os.getenv('LLM_PROVIDER', 'deepseek')  # 'deepseek', 'openai'
 
 # API Keys
 ANTHROPIC_API_KEY = os.getenv('ANTHROPIC_API_KEY', '')
@@ -283,7 +284,7 @@ def get_llm_config(provider=None):
     """Get LLM configuration for specified provider"""
     if provider is None:
         provider = LLM_PROVIDER
-    return LLM_CONFIG.get(provider, LLM_CONFIG['anthropic'])
+    return LLM_CONFIG.get(provider, LLM_CONFIG['deepseek'])
 
 
 def get_agent_tools(agent_name):
@@ -294,16 +295,18 @@ def get_agent_tools(agent_name):
 def validate_config():
     """Validate configuration settings"""
     errors = []
+    supported_providers = {'deepseek', 'openai'}
 
-    # Check API keys
-    if LLM_PROVIDER == 'anthropic' and not ANTHROPIC_API_KEY:
-        errors.append("ANTHROPIC_API_KEY not set")
-    elif LLM_PROVIDER == 'openai' and not OPENAI_API_KEY:
-        errors.append("OPENAI_API_KEY not set")
-    elif LLM_PROVIDER == 'google' and not GOOGLE_API_KEY:
-        errors.append("GOOGLE_API_KEY not set")
-    elif LLM_PROVIDER == 'deepseek' and not DEEPSEEK_API_KEY:
-        errors.append("DEEPSEEK_API_KEY not set")
+    if LLM_PROVIDER not in supported_providers:
+        errors.append(
+            f"Unsupported LLM_PROVIDER='{LLM_PROVIDER}'. Supported: deepseek, openai"
+        )
+    else:
+        # Check API keys for supported providers
+        if LLM_PROVIDER == 'openai' and not OPENAI_API_KEY:
+            errors.append("OPENAI_API_KEY not set")
+        elif LLM_PROVIDER == 'deepseek' and not DEEPSEEK_API_KEY:
+            errors.append("DEEPSEEK_API_KEY not set")
 
     # Check directories exist
     os.makedirs(OUTPUT_CONFIG['results_dir'], exist_ok=True)

@@ -584,7 +584,8 @@ This section maps discovered vulnerabilities to the OWASP Top 10 2025 framework.
 """
 
         web = posture.get("web_security", {})
-        headers_count = web.get("security_headers", 0)
+        # Recompute from raw HTTP headers to avoid stale/inconsistent schema.
+        headers_count = self._count_security_headers(recon.get("http_headers", {}))
 
         section += f"""
 - **V1: Architecture** - Basic review completed [+]
@@ -686,6 +687,68 @@ class DetailedReportGenerator:
         level1 = severity_order.get(sev1.upper(), 0)
         level2 = severity_order.get(sev2.upper(), 0)
         return sev1 if level1 >= level2 else sev2
+
+    def _count_security_headers_from_map(self, headers: Dict[str, Any]) -> int:
+        """Count common security headers from an HTTP header dictionary."""
+        if not isinstance(headers, dict):
+            return 0
+
+        headers_lower = {str(k).lower() for k in headers.keys()}
+        security_headers = {
+            "content-security-policy",
+            "x-frame-options",
+            "x-content-type-options",
+            "strict-transport-security",
+            "x-xss-protection",
+        }
+        return sum(1 for h in security_headers if h in headers_lower)
+
+    def _normalize_security_headers_count(self, web_security: Dict[str, Any]) -> int:
+        """Return a stable integer count even if security_headers uses mixed schemas."""
+        if not isinstance(web_security, dict):
+            return 0
+
+        value = web_security.get("security_headers", 0)
+
+        if isinstance(value, bool):
+            return int(value)
+        if isinstance(value, (int, float)):
+            return int(value)
+        if isinstance(value, str):
+            try:
+                return int(float(value.strip()))
+            except (ValueError, TypeError):
+                return 0
+
+        if isinstance(value, dict):
+            count_value = value.get("count")
+            if isinstance(count_value, (int, float)):
+                return int(count_value)
+            if isinstance(count_value, str):
+                try:
+                    return int(float(count_value.strip()))
+                except (ValueError, TypeError):
+                    pass
+
+            present = value.get("present")
+            if isinstance(present, list):
+                return len(present)
+
+            missing_headers = value.get("missing_headers")
+            if isinstance(missing_headers, list):
+                return max(0, 5 - len(missing_headers))
+
+            headers_map = value.get("headers")
+            if isinstance(headers_map, dict):
+                return self._count_security_headers_from_map(headers_map)
+
+            nested_value = value.get("security_headers")
+            if nested_value is not value and isinstance(nested_value, (dict, int, float, str, bool)):
+                return self._normalize_security_headers_count({"security_headers": nested_value})
+
+            return self._count_security_headers_from_map(value)
+
+        return 0
 
     def generate_markdown_report(self) -> str:
         """Generate detailed markdown report"""
@@ -1107,7 +1170,7 @@ This section maps discovered signals to the OWASP Top 10 2025 framework.
 """
 
         web = posture.get("web_security", {}) or {}
-        headers_count = int(web.get("security_headers", 0) or 0)
+        headers_count = self._normalize_security_headers_count(web)
 
         section += f"""
 - **V1: Architecture** - Basic review completed [+]
@@ -1181,12 +1244,13 @@ This section maps discovered signals to the OWASP Top 10 2025 framework.
 
         # Web security risks (30 points)
         web = posture.get("web_security", {})
+        headers_count = self._normalize_security_headers_count(web)
         if not web.get("ssl_enabled"):
             risk_score += 15
             findings_list.append("SSL/TLS not enabled (+15 risk)")
-        if web.get("security_headers", 0) < 3:
+        if headers_count < 3:
             risk_score += 10
-            findings_list.append(f"Missing security headers ({web.get('security_headers', 0)}/5) (+10 risk)")
+            findings_list.append(f"Missing security headers ({headers_count}/5) (+10 risk)")
 
         # Email security risks (10 points)
         spf_dmarc = recon.get("spf_dmarc", {})
@@ -1306,9 +1370,10 @@ Risk Breakdown:
 
         # Web security stats
         web = posture.get("web_security", {})
+        headers_count = self._normalize_security_headers_count(web)
         summary += f"| SSL/TLS | {'[+] Enabled' if web.get('ssl_enabled') else '[x] Disabled'} | Encryption status |\n"
-        summary += f"| Security Headers | {web.get('security_headers', 0)}/5 | "
-        summary += f"{'[+] Good' if web.get('security_headers', 0) >= 4 else '[!] Needs improvement' if web.get('security_headers', 0) >= 2 else '[x] Poor'} |\n"
+        summary += f"| Security Headers | {headers_count}/5 | "
+        summary += f"{'[+] Good' if headers_count >= 4 else '[!] Needs improvement' if headers_count >= 2 else '[x] Poor'} |\n"
 
         # Vulnerability stats
         v = posture.get("vulnerabilities", {})
@@ -1901,6 +1966,7 @@ Timestamp:  {dns_data.get('timestamp', 'N/A')}
         web = posture.get("web_security", {}) or {}
         vulns = posture.get("vulnerabilities", {}) or {}
         if infra or web or vulns:
+            headers_count = self._normalize_security_headers_count(web)
             section += "\n**Infrastructure Security:**\n"
             section += f"- DNS resolved: {'Yes' if infra.get('dns_configured') else 'No'}\n"
             section += f"- WHOIS available: {'Yes' if infra.get('has_whois') else 'No'}\n"
@@ -1908,7 +1974,7 @@ Timestamp:  {dns_data.get('timestamp', 'N/A')}
 
             section += "\n**Web Application Security:**\n"
             section += f"- SSL/TLS enabled: {'Yes' if web.get('ssl_enabled') else 'No'}\n"
-            section += f"- Security headers present: {web.get('security_headers', 0)}\n"
+            section += f"- Security headers present: {headers_count}\n"
             section += f"- Technology detected: {'Yes' if web.get('technologies_detected') else 'No'}\n"
 
             section += "\n**Vulnerability Summary (Automated Heuristics):**\n"
@@ -2092,7 +2158,8 @@ This section provides prioritized, actionable recommendations to improve the sec
             })
 
         # Missing security headers
-        if web.get("security_headers", 0) < 3:
+        headers_count = self._normalize_security_headers_count(web)
+        if headers_count < 3:
             high_items.append({
                 "title": "Configure Essential Security Headers",
                 "benefit": "Protect against common web attacks (clickjacking, MIME sniffing, XSS)",
